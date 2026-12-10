@@ -1,0 +1,393 @@
+#!/usr/bin/env python3
+"""Dashboard de terminais abertos: escaneia sessões de terminal desta máquina,
+descobre em que projeto/assunto cada uma está trabalhando (via sessões do
+Claude Code e do Codex CLI) e serve uma página HTTP com o resumo.
+
+Uso: python3 server.py [porta]   (padrão: 8321)
+"""
+import glob
+import json
+import os
+import re
+import subprocess
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlsplit
+
+import history
+from ui import render, render_history
+
+HOME = os.path.expanduser("~")
+PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 8321
+CLAUDE_PROJECTS = os.path.join(HOME, ".claude", "projects")
+CODEX_SESSIONS = os.path.join(HOME, ".codex", "sessions")
+SCAN_LOCK = threading.Lock()
+
+# o tty entra como argumento, nunca dentro do texto do script
+FOCUS_SCRIPT = """on run argv
+  set alvo to "/dev/" & item 1 of argv
+  tell application "Terminal"
+    repeat with w in windows
+      try
+        repeat with t in tabs of w
+          if tty of t is alvo then
+            set selected tab of w to t
+            if miniaturized of w then set miniaturized of w to false
+            set index of w to 1
+            activate
+            return "ok"
+          end if
+        end repeat
+      end try
+    end repeat
+  end tell
+  return "ausente"
+end run"""
+NO_PERMISSION = ("O macOS bloqueou. Libere em Ajustes do Sistema > Privacidade e Segurança "
+                 "> Automação > python > Terminal.")
+
+
+def run(cmd):
+    try:
+        # start_epoch lê datas em português; sob o launchd o locale vem vazio
+        env = dict(os.environ, LC_ALL="pt_BR.UTF-8")
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=30, env=env).stdout
+    except Exception:
+        return ""
+
+
+def terminals():
+    """Lista TTYs abertos com o shell e o agente rodando em cada um."""
+    out = run(["ps", "-eo", "tty,pid,ppid,lstart,command"])
+    if not out.strip():  # senão uma falha do ps fecharia todas as sessões
+        raise RuntimeError("ps não respondeu")
+    procs = []
+    for line in out.splitlines()[1:]:
+        parts = line.split(None, 8)
+        if len(parts) < 9:
+            continue
+        tty, pid, ppid = parts[0], parts[1], parts[2]
+        lstart, cmd = " ".join(parts[3:8]), parts[8]
+        if tty in ("??", "TT"):
+            continue
+        procs.append({"tty": tty, "pid": int(pid), "ppid": int(ppid),
+                      "lstart": lstart, "cmd": cmd})
+    sessions = {}
+    for p in procs:
+        sessions.setdefault(p["tty"], []).append(p)
+    result = []
+    for tty, ps in sorted(sessions.items()):
+        shell = next((p for p in ps if p["cmd"].strip() in ("-zsh", "-bash", "zsh", "bash")), None)
+        # agente = processo filho do shell que não é MCP/servidor auxiliar
+        agent = None
+        for p in ps:
+            c = p["cmd"]
+            if shell and p["ppid"] != shell["pid"]:
+                continue
+            if re.search(r"(^|/)(claude|codex|vibe|gemini|aider)(\s|$)", c):
+                agent = p
+                break
+        if not shell:
+            continue
+        entry = {
+            "tty": tty,
+            "agent": "desconhecido",
+            "agent_cmd": "",
+            "pid": shell["pid"],
+            "started": shell["lstart"],
+            "session_id": "",
+            "cwd": "",
+            "topic": [],
+            "last_epoch": None,
+        }
+        if agent:
+            c = agent["cmd"]
+            entry["agent_cmd"] = c
+            if re.search(r"(^|/)claude(\s|$)", c):
+                entry["agent"] = "Claude Code"
+            elif re.search(r"(^|/)codex(\s|$)", c):
+                entry["agent"] = "Codex CLI"
+            elif re.search(r"(^|/)vibe", c):
+                entry["agent"] = "Mistral Vibe"
+                m = re.search(r"--resume\s+([0-9a-f-]+)", c)
+                if m:
+                    entry["session_id"] = m.group(1)
+            entry["pid"] = agent["pid"]
+            entry["started"] = agent["lstart"]
+        result.append(entry)
+    return result
+
+
+MES = {"jan": 1, "fev": 2, "mar": 3, "abr": 4, "mai": 5, "jun": 6,
+       "jul": 7, "ago": 8, "set": 9, "out": 10, "nov": 11, "dez": 12}
+
+
+def start_epoch(lstart):
+    """Converte 'qua 9 dez 18:48:52 2026' (locale do macOS) para epoch local."""
+    try:
+        parts = lstart.split()
+        hh, mm, ss = (int(x) for x in parts[3].split(":"))
+        return time.mktime((int(parts[4]), MES[parts[2][:3].lower()], int(parts[1]),
+                            hh, mm, ss, 0, 0, -1))
+    except Exception:
+        return None
+
+
+def first_user_texts(path, limit=3, max_chars=220, max_lines=4000):
+    """Primeiras mensagens reais do usuário em uma sessão Claude (.jsonl)."""
+    texts = []
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            for i, line in enumerate(fh):
+                if i > max_lines or len(texts) >= limit:
+                    break
+                try:
+                    d = json.loads(line)
+                except Exception:
+                    continue
+                if d.get("type") == "summary":
+                    texts.append("📌 " + str(d.get("summary", ""))[:max_chars])
+                    continue
+                if d.get("type") != "user" or d.get("isMeta"):
+                    continue
+                msg = d.get("message", {})
+                content = msg.get("content")
+                text = ""
+                if isinstance(content, str):
+                    text = content
+                elif isinstance(content, list):
+                    parts = [c.get("text", "") for c in content
+                             if isinstance(c, dict) and c.get("type") == "text"]
+                    text = " ".join(parts)
+                text = text.strip()
+                if not text or text.startswith("<") or text.startswith("Caveat"):
+                    continue
+                if text.startswith("[Request interrupted"):
+                    continue
+                texts.append(text[:max_chars])
+    except Exception:
+        pass
+    return texts
+
+
+def claude_sessions_index():
+    """Índice de sessões recentes do Claude Code: (ts_inicial, ts_final, cwd, arquivo)."""
+    idx = []
+    for f in glob.glob(os.path.join(CLAUDE_PROJECTS, "*", "*.jsonl")):
+        try:
+            if time.time() - os.path.getmtime(f) > 60 * 60 * 48:
+                continue
+        except Exception:
+            continue
+        first_ts, cwd, last_ts = None, "", None
+        try:
+            with open(f, encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    if cwd and first_ts and last_ts:
+                        break
+                    try:
+                        d = json.loads(line)
+                    except Exception:
+                        continue
+                    if not cwd:
+                        cwd = d.get("cwd", "")
+                    ts = d.get("timestamp")
+                    if ts and not first_ts:
+                        first_ts = ts
+                    if ts:
+                        last_ts = ts
+        except Exception:
+            continue
+        if first_ts:
+            idx.append({"first": first_ts, "last": last_ts or "", "cwd": cwd, "file": f})
+    return idx
+
+
+def match_claude_session(entry, idx):
+    """Casa um processo `claude` com a sessão iniciada na mesma hora."""
+    st = start_epoch(entry["started"])
+    if st is None:
+        return None
+    best, best_delta = None, 10**9
+    for s in idx:
+        try:
+            # timestamp da sessão é UTC: epoch local = mktime(naive) - offset (tz oeste positivo aqui)
+            t = time.mktime(time.strptime(s["first"][:19], "%Y-%m-%dT%H:%M:%S")) - time.timezone
+        except Exception:
+            continue
+        delta = abs(t - st)
+        if delta < best_delta:
+            best, best_delta = s, delta
+    if best and best_delta < 60 * 60 * 2:
+        return best
+    return None
+
+
+def codex_session(entry):
+    """Acha o rollout do Codex com timestamp do nome de arquivo ≈ início do processo."""
+    st = start_epoch(entry["started"])
+    if st is None:
+        return None, []
+    best, best_delta, texts = None, 10**9, []
+    for f in glob.glob(os.path.join(CODEX_SESSIONS, "*", "*", "*", "rollout-*.jsonl")):
+        m = re.search(r"rollout-(\d{4})-(\d{2})-(\d{2})T(\d{2})-(\d{2})-(\d{2})", os.path.basename(f))
+        if not m:
+            continue
+        try:
+            t = time.mktime(tuple(int(x) for x in m.groups()) + (0, 0, 0))
+        except Exception:
+            continue
+        if abs(t - st) < best_delta:
+            best, best_delta = f, abs(t - st)
+    if not best or best_delta > 60 * 60 * 2:
+        return None, []
+    try:
+        with open(best, encoding="utf-8", errors="replace") as fh:
+            n = 0
+            for line in fh:
+                if n >= 3:
+                    break
+                try:
+                    d = json.loads(line)
+                except Exception:
+                    continue
+                p = d.get("payload", {})
+                if not isinstance(p, dict):
+                    continue
+                if p.get("role") == "user" or p.get("type") == "user_message":
+                    content = p.get("content") or p.get("message") or ""
+                    if isinstance(content, list):
+                        content = " ".join(
+                            c.get("text", "") for c in content if isinstance(c, dict))
+                    text = str(content).strip()
+                    if not text or text.startswith("<") or text.startswith("# AGENTS.md"):
+                        continue
+                    texts.append(text[:220])
+                    n += 1
+    except Exception:
+        pass
+    return best, texts
+
+
+def mtime(path):
+    """Última atividade real da sessão: quando o arquivo foi escrito."""
+    try:
+        return os.path.getmtime(path)
+    except OSError:
+        return None
+
+
+def codex_cwd(path):
+    """Pasta da sessão Codex, gravada na primeira linha (session_meta)."""
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            return json.loads(fh.readline())["payload"].get("cwd", "")
+    except Exception:
+        return ""
+
+
+def build_data():
+    idx = claude_sessions_index()
+    data = []
+    for e in terminals():
+        e["start_epoch"] = start_epoch(e["started"])
+        if e["agent"] == "Claude Code":
+            s = match_claude_session(e, idx)
+            if s:
+                e["session_id"] = os.path.basename(s["file"]).replace(".jsonl", "")
+                e["cwd"] = s["cwd"]
+                e["last_epoch"] = mtime(s["file"])
+                e["topic"] = first_user_texts(s["file"])
+        elif e["agent"] == "Codex CLI":
+            f, texts = codex_session(e)
+            if f:
+                e["session_id"] = os.path.basename(f)
+                e["topic"] = texts
+                e["last_epoch"] = mtime(f)
+                e["cwd"] = codex_cwd(f)
+        data.append(e)
+    return data
+
+
+def snapshot():
+    """Lê os terminais e atualiza o registro. Devolve (abertos, fechadas)."""
+    with SCAN_LOCK:
+        data = build_data()
+        return data, history.sync(data, time.time())
+
+
+def watch(every=30):
+    """Registra sessões novas e fechadas mesmo sem ninguém com a página aberta."""
+    while True:
+        try:
+            snapshot()
+        except Exception as exc:
+            print(f"leitura falhou: {exc}", file=sys.stderr, flush=True)
+        time.sleep(every)
+
+
+def focus_terminal(tty):
+    """Traz para a frente a aba do Terminal.app daquele tty. Devolve (status, mensagem)."""
+    if not re.fullmatch(r"ttys\d+", tty):
+        return 400, "Terminal inválido."
+    try:
+        r = subprocess.run(["osascript", "-e", FOCUS_SCRIPT, tty],
+                           capture_output=True, text=True, timeout=60)
+    except subprocess.TimeoutExpired:
+        return 500, NO_PERMISSION
+    if r.returncode:
+        if "-1743" in r.stderr:
+            return 500, NO_PERMISSION
+        print(f"osascript: {r.stderr.strip()}", file=sys.stderr, flush=True)
+        return 500, "Não consegui abrir o terminal."
+    if r.stdout.strip() != "ok":
+        return 404, "Esse terminal não está mais aberto."
+    return 200, "Terminal trazido para a frente."
+
+
+def from_this_page(headers):
+    """Só a própria página pode pedir ação: outro site não envia X-Painel sem preflight."""
+    return (headers.get("X-Painel") == "1"
+            and headers.get("Host") in (f"localhost:{PORT}", f"127.0.0.1:{PORT}"))
+
+
+class Handler(BaseHTTPRequestHandler):
+    def do_POST(self):
+        url = urlsplit(self.path)
+        if url.path != "/focar":
+            status, msg = 404, "Endereço desconhecido."
+        elif not from_this_page(self.headers):
+            status, msg = 403, "Pedido recusado."
+        else:
+            status, msg = focus_terminal(parse_qs(url.query).get("tty", [""])[0])
+        body = msg.encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        data, closed = snapshot()
+        if self.path.split("?")[0] == "/historico":
+            page = render_history(closed)
+        else:
+            page = render(data, len(closed))
+        body = page.encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *a):
+        pass
+
+
+if __name__ == "__main__":
+    print(f"Dashboard de terminais em http://localhost:{PORT}")
+    httpd = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
+    threading.Thread(target=watch, daemon=True).start()
+    httpd.serve_forever()
