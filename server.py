@@ -205,13 +205,30 @@ def claude_sessions_index():
     return idx
 
 
-def match_claude_session(entry, idx):
-    """Casa um processo `claude` com a sessão iniciada na mesma hora."""
+UUID_RE = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+
+
+def resume_id(cmd):
+    """UUID explícito na linha de comando (--resume/-r/--session-id), se houver."""
+    m = re.search(r"(?:--resume|--session-id|\s-r)[ =](" + UUID_RE + ")", cmd or "")
+    return m.group(1) if m else None
+
+
+def match_claude_session(entry, idx, used=()):
+    """Casa um processo `claude` com a sessão: por id explícito; senão pela hora
+    de início, sem repetir uma sessão já ligada a outro terminal."""
+    rid = resume_id(entry.get("agent_cmd"))
+    if rid:
+        for s in idx:
+            if os.path.basename(s["file"]) == rid + ".jsonl":
+                return s
     st = start_epoch(entry["started"])
     if st is None:
         return None
     best, best_delta = None, 10**9
     for s in idx:
+        if s["file"] in used:
+            continue
         try:
             # timestamp da sessão é UTC: epoch local = mktime(naive) - offset (tz oeste positivo aqui)
             t = time.mktime(time.strptime(s["first"][:19], "%Y-%m-%dT%H:%M:%S")) - time.timezone
@@ -225,15 +242,16 @@ def match_claude_session(entry, idx):
     return None
 
 
-def codex_session(entry):
-    """Acha o rollout do Codex com timestamp do nome de arquivo ≈ início do processo."""
+def codex_session(entry, used=()):
+    """Acha o rollout do Codex com timestamp do nome de arquivo ≈ início do processo,
+    sem repetir um rollout já ligado a outro terminal."""
     st = start_epoch(entry["started"])
     if st is None:
         return None, []
     best, best_delta, texts = None, 10**9, []
     for f in glob.glob(os.path.join(CODEX_SESSIONS, "*", "*", "*", "rollout-*.jsonl")):
         m = re.search(r"rollout-(\d{4})-(\d{2})-(\d{2})T(\d{2})-(\d{2})-(\d{2})", os.path.basename(f))
-        if not m:
+        if not m or f in used:
             continue
         try:
             t = time.mktime(tuple(int(x) for x in m.groups()) + (0, 0, 0))
@@ -291,23 +309,28 @@ def codex_cwd(path):
 def build_data():
     idx = claude_sessions_index()
     data = []
-    for e in terminals():
+    used = set()
+    # mais antigo primeiro: cada sessão fica com um terminal só
+    for e in sorted(terminals(), key=lambda x: start_epoch(x["started"]) or 0):
         e["start_epoch"] = start_epoch(e["started"])
         if e["agent"] == "Claude Code":
-            s = match_claude_session(e, idx)
+            s = match_claude_session(e, idx, used)
             if s:
+                used.add(s["file"])
                 e["session_id"] = os.path.basename(s["file"]).replace(".jsonl", "")
                 e["cwd"] = s["cwd"]
                 e["last_epoch"] = mtime(s["file"])
                 e["topic"] = first_user_texts(s["file"])
         elif e["agent"] == "Codex CLI":
-            f, texts = codex_session(e)
+            f, texts = codex_session(e, used)
             if f:
+                used.add(f)
                 e["session_id"] = os.path.basename(f)
                 e["topic"] = texts
                 e["last_epoch"] = mtime(f)
                 e["cwd"] = codex_cwd(f)
         data.append(e)
+    data.sort(key=lambda x: x["tty"])
     return data
 
 
