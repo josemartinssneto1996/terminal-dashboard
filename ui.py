@@ -133,6 +133,7 @@ def row(e, now):
     <div class="what">
       <h2{'' if topic else ' class="none"'} title="{esc(title)}">{mark(title)}</h2>
       {f'<p class="path">{esc(path)}</p>' if path else ''}
+      {f'<p class="path conta">{esc(e["conta"])}</p>' if e.get("conta") else ''}
       {more}
     </div>
     <div class="state">

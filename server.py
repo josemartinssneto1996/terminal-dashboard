@@ -5,6 +5,7 @@ Claude Code e do Codex CLI) e serve uma página HTTP com o resumo.
 
 Uso: python3 server.py [porta]   (padrão: 8321)
 """
+import base64
 import glob
 import json
 import os
@@ -172,10 +173,45 @@ def first_user_texts(path, limit=3, max_chars=220, max_lines=4000):
     return texts
 
 
-def claude_sessions_index():
+def proc_home(pid, var):
+    """Valor de uma variável de ambiente do processo (CLAUDE_CONFIG_DIR, CODEX_HOME)."""
+    m = re.search(r"(?:^|\s)" + var + r"=(\S+)", run(["ps", "eww", "-p", str(pid)]))
+    return m.group(1) if m else ""
+
+
+def claude_root(entry):
+    """Pasta de projetos do perfil que abriu este Claude (padrão: ~/.claude)."""
+    home = proc_home(entry["pid"], "CLAUDE_CONFIG_DIR") or os.path.join(HOME, ".claude")
+    return home, os.path.join(home, "projects")
+
+
+def codex_home(entry):
+    return proc_home(entry["pid"], "CODEX_HOME") or os.path.join(HOME, ".codex")
+
+
+def account_email(kind, home):
+    """E-mail da conta do perfil. Lê só o e-mail: token nunca sai do arquivo."""
+    try:
+        if kind == "claude":
+            for f in (os.path.join(home, ".claude.json"), os.path.join(HOME, ".claude.json")):
+                if os.path.exists(f):
+                    with open(f, encoding="utf-8") as fh:
+                        return (json.load(fh).get("oauthAccount") or {}).get("emailAddress", "")
+        else:
+            with open(os.path.join(home, "auth.json"), encoding="utf-8") as fh:
+                tok = (json.load(fh).get("tokens") or {}).get("id_token", "")
+            part = tok.split(".")[1]
+            part += "=" * (-len(part) % 4)
+            return json.loads(base64.urlsafe_b64decode(part)).get("email", "")
+    except Exception:
+        pass
+    return ""
+
+
+def claude_sessions_index(root=CLAUDE_PROJECTS):
     """Índice de sessões recentes do Claude Code: (ts_inicial, ts_final, cwd, arquivo)."""
     idx = []
-    for f in glob.glob(os.path.join(CLAUDE_PROJECTS, "*", "*.jsonl")):
+    for f in glob.glob(os.path.join(root, "*", "*.jsonl")):
         try:
             if time.time() - os.path.getmtime(f) > 60 * 60 * 48:
                 continue
@@ -242,14 +278,15 @@ def match_claude_session(entry, idx, used=()):
     return None
 
 
-def codex_session(entry, used=()):
+def codex_session(entry, used=(), home=None):
     """Acha o rollout do Codex com timestamp do nome de arquivo ≈ início do processo,
     sem repetir um rollout já ligado a outro terminal."""
     st = start_epoch(entry["started"])
     if st is None:
         return None, []
     best, best_delta, texts = None, 10**9, []
-    for f in glob.glob(os.path.join(CODEX_SESSIONS, "*", "*", "*", "rollout-*.jsonl")):
+    root = os.path.join(home, "sessions") if home else CODEX_SESSIONS
+    for f in glob.glob(os.path.join(root, "*", "*", "*", "rollout-*.jsonl")):
         m = re.search(r"rollout-(\d{4})-(\d{2})-(\d{2})T(\d{2})-(\d{2})-(\d{2})", os.path.basename(f))
         if not m or f in used:
             continue
@@ -307,14 +344,18 @@ def codex_cwd(path):
 
 
 def build_data():
-    idx = claude_sessions_index()
+    idx_by_root = {}
     data = []
     used = set()
     # mais antigo primeiro: cada sessão fica com um terminal só
     for e in sorted(terminals(), key=lambda x: start_epoch(x["started"]) or 0):
         e["start_epoch"] = start_epoch(e["started"])
         if e["agent"] == "Claude Code":
-            s = match_claude_session(e, idx, used)
+            home, root = claude_root(e)
+            if root not in idx_by_root:
+                idx_by_root[root] = claude_sessions_index(root)
+            e["conta"] = account_email("claude", home)
+            s = match_claude_session(e, idx_by_root[root], used)
             if s:
                 used.add(s["file"])
                 e["session_id"] = os.path.basename(s["file"]).replace(".jsonl", "")
@@ -322,7 +363,9 @@ def build_data():
                 e["last_epoch"] = mtime(s["file"])
                 e["topic"] = first_user_texts(s["file"])
         elif e["agent"] == "Codex CLI":
-            f, texts = codex_session(e, used)
+            home = codex_home(e)
+            e["conta"] = account_email("codex", home)
+            f, texts = codex_session(e, used, home)
             if f:
                 used.add(f)
                 e["session_id"] = os.path.basename(f)
