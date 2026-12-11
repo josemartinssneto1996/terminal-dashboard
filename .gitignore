@@ -1,2 +1,6 @@
 __pycache__/
 .DS_Store
+# dados locais: trechos de pedidos e nomes de clientes
+historico.json*
+clientes.txt
+*.bak-*
