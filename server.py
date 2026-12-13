@@ -87,7 +87,7 @@ def terminals():
             c = p["cmd"]
             if shell and p["ppid"] != shell["pid"]:
                 continue
-            if re.search(r"(^|/)(claude|codex|vibe|gemini|aider)(\s|$)", c):
+            if re.search(r"(^|/)(claude|codex|vibe|VIBE|gemini|aider)(\s|$)", c):
                 agent = p
                 break
         if not shell:
@@ -110,7 +110,7 @@ def terminals():
                 entry["agent"] = "Claude Code"
             elif re.search(r"(^|/)codex(\s|$)", c):
                 entry["agent"] = "Codex CLI"
-            elif re.search(r"(^|/)vibe", c):
+            elif re.search(r"(^|/)(vibe|VIBE)", c):
                 entry["agent"] = "Mistral Vibe"
                 m = re.search(r"--resume\s+([0-9a-f-]+)", c)
                 if m:
@@ -187,6 +187,21 @@ def claude_root(entry):
 
 def codex_home(entry):
     return proc_home(entry["pid"], "CODEX_HOME") or os.path.join(HOME, ".codex")
+
+
+def vibe_account():
+    """O Vibe não grava e-mail: vale ~/.vibe/conta.txt; sem ele, só o plano."""
+    try:
+        with open(os.path.join(HOME, ".vibe", "conta.txt"), encoding="utf-8") as fh:
+            return fh.read().strip()
+    except OSError:
+        pass
+    try:
+        with open(os.path.join(HOME, ".vibe", "whoami_cache.json"), encoding="utf-8") as fh:
+            last = max(json.load(fh).values(), key=lambda v: str(v.get("stored_at_timestamp", "")))
+        return "plano " + last["payload"]["plan_name"]
+    except Exception:
+        return ""
 
 
 def account_email(kind, home):
@@ -350,6 +365,8 @@ def build_data():
     # mais antigo primeiro: cada sessão fica com um terminal só
     for e in sorted(terminals(), key=lambda x: start_epoch(x["started"]) or 0):
         e["start_epoch"] = start_epoch(e["started"])
+        if e["agent"] == "Mistral Vibe":
+            e["conta"] = vibe_account()
         if e["agent"] == "Claude Code":
             home, root = claude_root(e)
             if root not in idx_by_root:
@@ -436,6 +453,17 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self):
+        # /ping: a aba aberta avisa que existe; /aberto: 1 se existe, 0 se é para abrir
+        if self.path in ("/ping", "/aberto"):
+            now = time.time()
+            seen = now - getattr(Handler, "seen", 0) < 150
+            Handler.seen = now
+            body = b"1" if seen else b"0"
+            self.send_response(200)
+            self.send_header("Content-Length", "1")
+            self.end_headers()
+            self.wfile.write(body)
+            return
         data, closed = snapshot()
         if self.path.split("?")[0] == "/historico":
             page = render_history(closed)

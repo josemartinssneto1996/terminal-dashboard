@@ -127,13 +127,12 @@ def row(e, now):
     return f"""
   <li class="item row {kind} {state}{'' if closed else ' open'}" data-kind="{kind}" data-search="{esc(search)}">
     <div class="tab" title="{esc(e['tty'])}, pid {esc(e['pid'])}">
-      <span class="num">{esc(tab_number(e['tty']))}</span>
       <span class="who">{label}</span>
+      {f'<span class="conta">{esc(e["conta"])}</span>' if e.get("conta") else ''}
     </div>
     <div class="what">
       <h2{'' if topic else ' class="none"'} title="{esc(title)}">{mark(title)}</h2>
       {f'<p class="path">{esc(path)}</p>' if path else ''}
-      {f'<p class="path conta">{esc(e["conta"])}</p>' if e.get("conta") else ''}
       {more}
     </div>
     <div class="state">
@@ -270,13 +269,13 @@ PAGE = """<!doctype html>
   .vibe   { --agent:var(--vibe); }
   .shell  { --agent:var(--shell); }
 
-  .row { display:grid; grid-template-columns:84px minmax(0,1fr) 210px; gap:18px;
+  .row { display:grid; grid-template-columns:300px minmax(0,1fr) 210px; gap:18px;
     padding:16px 0; border-bottom:1px solid var(--line); }
-  .tab { align-self:start; display:flex; flex-direction:column; align-items:center; gap:2px;
-    padding:8px 0; border-radius:10px; color:var(--agent);
-    background:color-mix(in srgb, var(--agent) 13%, transparent); }
-  .num { font:700 1.7rem/1.1 var(--mono); }
-  .who { font-size:.75rem; font-weight:600; }
+  .tab { align-self:start; display:flex; flex-direction:column; align-items:center; gap:4px;
+    padding:14px 6px; border-radius:10px; text-align:center;
+    color:var(--bg); background:var(--agent); }
+  .who { font-size:1.35rem; font-weight:800; line-height:1.15; text-transform:uppercase; }
+  .tab .conta { font-size:.88rem; font-weight:700; line-height:1.3; white-space:nowrap; }
   h2 { margin:0; font-size:1.15rem; font-weight:600; line-height:1.4; overflow-wrap:anywhere;
     display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden; }
   h2.none { color:var(--muted); font-weight:400; }
@@ -309,12 +308,12 @@ PAGE = """<!doctype html>
   .chip b { color:var(--text); font-family:var(--mono); margin-right:4px; }
   .blank, #nomatch { padding:32px 0; color:var(--muted); }
 
-  @media (max-width:680px) {
+  @media (max-width:860px) {
     .wrap { padding:0 14px 32px; }
     .top { position:static; }
-    .row { grid-template-columns:62px minmax(0,1fr); gap:6px 12px; }
-    .num { font-size:1.3rem; }
-    .state { grid-column:2; flex-direction:row; flex-wrap:wrap; align-items:center;
+    .row { grid-template-columns:minmax(0,1fr); gap:6px 12px; }
+    .who { font-size:.95rem; }
+    .state { grid-column:1; flex-direction:row; flex-wrap:wrap; align-items:center;
       text-align:left; gap:4px 12px; }
     .row .go { margin-top:2px; }
     #filters { flex-wrap:nowrap; overflow-x:auto; max-width:100%; }
@@ -332,7 +331,7 @@ PAGE = """<!doctype html>
       <span id="status" role="status">Atualizado às __STAMP__</span>
     </div>
     <div class="tools">
-      <input id="q" type="search" placeholder="Buscar por assunto, pasta ou número (tecla /)"
+      <input id="q" type="search" placeholder="Buscar por assunto ou pasta (tecla /)"
         aria-label="Buscar terminais" autocomplete="off">
       <div id="filters" role="group" aria-label="Filtrar por agente">__FILTERS__</div>
     </div>
@@ -419,6 +418,8 @@ PAGE = """<!doctype html>
       const r = await fetch(location.pathname, { cache: "no-store", signal: AbortSignal.timeout(20000) });
       if (!r.ok) throw new Error(r.status);
       const next = new DOMParser().parseFromString(await r.text(), "text/html");
+      // o visual mudou no servidor: recarrega a página inteira (só a lista não traz o CSS novo)
+      if (next.querySelector("style").textContent !== document.querySelector("style").textContent) return location.reload();
       const open = [...document.querySelectorAll("details[open]")].map(d => d.dataset.key);
       for (const id of ["nav", "summary", "filters", "list", "status"])
         $(id).replaceChildren(...next.getElementById(id).childNodes);
@@ -432,6 +433,10 @@ PAGE = """<!doctype html>
       busy = false;
     }
   }
+  // avisa o servidor mesmo com a aba escondida, para o terminal novo não abrir outra
+  const ping = () => fetch("/ping", { cache: "no-store" }).catch(() => {});
+  ping();
+  setInterval(ping, 30000);
   setInterval(refresh, 30000);
   document.addEventListener("visibilitychange", refresh);
 })();
